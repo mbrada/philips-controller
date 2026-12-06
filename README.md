@@ -26,6 +26,10 @@ doing.
 - Power on uses Wake-on-LAN + `powerstate`, so it wakes the TV even from deep standby.
   The magic packet goes to both the wired and the Wi-Fi interface, so it keeps working
   when the TV switches between them.
+- When the TV gets a different IP address (it switches between wired and Wi-Fi, or DHCP
+  hands out another one), the remote finds it by itself – in the ARP table by its MAC
+  addresses, or by scanning the network – and recognises it by its MAC address or the
+  saved pairing, so there is no need to pair again.
 - Tray icon with a quick menu (show / hide, power on, power off, mute, quit).
   Closing the window only hides it to the tray.
 - Keyboard control in the window: arrows, Enter, Backspace / Esc, Space, + / −, M and

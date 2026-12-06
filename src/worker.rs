@@ -2,6 +2,7 @@
 //!
 //! Když TV přestane odpovídat, worker se k ní připojí znovu sám: se zobrazeným oknem
 //! průběžně na pozadí (s prodlužujícími se pauzami), se skrytým hned při dalším příkazu.
+//! Když mezitím TV dostala jinou adresu (přešla mezi kabelem a Wi-Fi), najde ji v síti.
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
@@ -13,7 +14,7 @@ use eframe::egui;
 use crate::config::{Config, Layout};
 use crate::discovery::{self, FoundTv};
 use crate::i18n::{tr, trf};
-use crate::tv::{self, AuthRejected, PairingSession, PhilipsTv};
+use crate::tv::{self, AuthRejected, PairingSession, PhilipsTv, SystemInfo};
 use crate::wol;
 
 /// Stisk, který čekal ve frontě déle, už nemá smysl posílat (TV byla nedostupná).
@@ -25,6 +26,11 @@ const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(15);
 /// Stisky během výpadku se řadí do fronty – každý nemusí znovu čekat na nedostupnou TV.
 const RETRY_ON_DEMAND_GAP: Duration = Duration::from_secs(2);
+/// TV na známé adrese neodpovídá a mohla dostat jinou – síť se kvůli tomu prohledá
+/// nejvýš jednou za tuto dobu…
+const RELOCATE_SCAN_GAP: Duration = Duration::from_secs(60);
+/// …a při zapínání častěji: po probuzení TV naběhne na kterémkoli ze svých rozhraní.
+const POWER_ON_SCAN_GAP: Duration = Duration::from_secs(5);
 /// YouTube na TV při skryté liště první stisk jen „probudí“ ovládání a akci provede až
 /// druhý. `Play` a `Pause` jen nastavují stav, takže je posíláme dvakrát – druhý stisk
 /// nic nevrátí zpátky (na rozdíl od `PlayPause` nebo OK, které přepínají).
@@ -73,6 +79,7 @@ pub fn spawn(ctx: egui::Context, config: Config) -> (Sender<Command>, Receiver<E
             pairing: None,
             retry: None,
             last_seen: Instant::now(),
+            last_scan: None,
             visible: false,
             events: event_tx,
             ctx,
@@ -138,6 +145,8 @@ struct Worker {
     retry: Option<Retry>,
     /// Kdy TV naposledy odpověděla.
     last_seen: Instant,
+    /// Kdy se naposledy hledala TV na jiné adrese.
+    last_scan: Option<Instant>,
     visible: bool,
     events: Sender<Event>,
     ctx: egui::Context,
@@ -339,18 +348,69 @@ impl Worker {
 
     /// Připojí se, jestli TV odpovídá; jinak naplánuje další pokus.
     fn try_connect(&mut self, host: &str) -> bool {
-        if !tv::accepts_connections(host) {
+        let Some(host) = self.reachable_host(host, RELOCATE_SCAN_GAP) else {
             self.retry.get_or_insert_with(Retry::new).failed();
             self.emit(Event::Offline(self.unreachable_text(None)));
             return false;
-        }
-        match self.connect(host) {
+        };
+        match self.connect(&host) {
             Ok(()) => true,
             Err(err) => {
                 self.retry.get_or_insert_with(Retry::new).failed();
                 self.emit(Event::Offline(self.unreachable_text(Some(&err))));
                 false
             }
+        }
+    }
+
+    /// Adresa, na které TV přijímá spojení: ta známá, nebo nová, když TV mezitím dostala
+    /// jinou (přešla mezi kabelem a Wi-Fi, DHCP jí přidělil jinou).
+    fn reachable_host(&mut self, host: &str, scan_gap: Duration) -> Option<String> {
+        if tv::accepts_connections(host) {
+            Some(host.to_owned())
+        } else {
+            self.find_moved_tv(host, scan_gap)
+        }
+    }
+
+    /// Hledá známou TV jinde než na `old_host`: nejdřív v ARP tabulce podle MAC adres,
+    /// potom prohledáním sítě (nejvýš jednou za `scan_gap`).
+    fn find_moved_tv(&mut self, old_host: &str, scan_gap: Duration) -> Option<String> {
+        if self.config.macs.is_empty() && self.config.credentials.is_none() {
+            return None; // Nebylo by podle čeho ji poznat.
+        }
+        if let Some(host) = wol::hosts_from_arp(&self.config.macs)
+            .into_iter()
+            .find(|host| host != old_host && tv::accepts_connections(host))
+        {
+            return Some(host);
+        }
+        if self.last_scan.is_some_and(|at| at.elapsed() < scan_gap) {
+            return None;
+        }
+        self.last_scan = Some(Instant::now());
+        discovery::discover()
+            .into_iter()
+            .filter(|found| found.host != old_host)
+            .find(|found| matches!(self.is_known_tv(&found.host, &found.info), Ok(true)))
+            .map(|found| found.host)
+    }
+
+    /// Je TV na adrese `host` ta, kterou už známe? Pozná se podle MAC adresy z ARP
+    /// tabulky, a když ji tabulka nemá (TV za routerem, jiný systém než Linux), podle
+    /// toho, že přijme uložené spárování – to platí jen u TV, která ho vydala.
+    /// Chyba znamená, že se to zjistit nepodařilo (TV přestala odpovídat).
+    fn is_known_tv(&self, host: &str, info: &SystemInfo) -> Result<bool> {
+        if wol::mac_from_arp(host).is_some_and(|mac| wol::contains_mac(&self.config.macs, &mac)) {
+            return Ok(true);
+        }
+        let Some(credentials) = self.config.credentials.clone().filter(|_| info.secure) else {
+            return Ok(false);
+        };
+        match PhilipsTv::new(host, info.clone(), Some(credentials))?.power_state() {
+            Ok(_) => Ok(true),
+            Err(err) if err.is::<AuthRejected>() => Ok(false),
+            Err(err) => Err(err),
         }
     }
 
@@ -382,10 +442,13 @@ impl Worker {
         let info = PhilipsTv::probe(host)?;
 
         if self.config.host.as_deref() != Some(host) {
-            // Jiná TV – údaje té předchozí neplatí, zkratky zůstávají.
+            // Jiná TV – údaje té předchozí neplatí, zkratky zůstávají. Stejná TV na nové
+            // adrese si spárování i MAC adresy nechá.
+            if !self.is_known_tv(host, &info)? {
+                self.config.macs.clear();
+                self.config.credentials = None;
+            }
             self.config.host = Some(host.to_owned());
-            self.config.macs.clear();
-            self.config.credentials = None;
         }
         self.config.name = Some(info.name.clone());
 
@@ -491,8 +554,12 @@ impl Worker {
         let mut requested = false;
         while Instant::now() < deadline {
             if !self.is_online() {
-                // TV byla úplně vypnutá – čekáme, až se po Wake-on-LAN probudí API.
-                if !tv::accepts_connections(&host) || self.connect(&host).is_err() {
+                // TV byla úplně vypnutá – čekáme, až se po Wake-on-LAN probudí API, třeba
+                // i na jiné adrese, když se probudí jiné rozhraní než minule.
+                let connected = self
+                    .reachable_host(&host, POWER_ON_SCAN_GAP)
+                    .is_some_and(|found| self.connect(&found).is_ok());
+                if !connected {
                     thread::sleep(Duration::from_secs(1));
                     continue;
                 }

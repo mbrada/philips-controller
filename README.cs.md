@@ -24,6 +24,9 @@ zkratkami pro X11, takže televizi ovládáte, aniž byste odbíhali od práce.
   a teletext.
 - Zapnutí používá Wake-on-LAN + `powerstate`, takže televizi probudí i z hlubokého
   standby. Magic packet jde na kabel i Wi-Fi, takže nevadí, když TV mezi nimi přejde.
+- Když TV dostane jinou IP adresu (přejde mezi kabelem a Wi-Fi, DHCP jí přidělí jinou),
+  ovladač ji najde sám – v ARP tabulce podle MAC adres, případně prohledáním sítě –
+  a pozná ji podle MAC adresy nebo uloženého spárování, takže se nemusí párovat znovu.
 - Ikona v systémové liště (zobrazit / skrýt, zapnout, vypnout, ztlumit, ukončit).
   Křížek okno jen schová do lišty.
 - Ovládání klávesnicí v okně: šipky, Enter, Backspace / Esc, mezerník, + / −, M atd. –
